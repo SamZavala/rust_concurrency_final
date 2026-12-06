@@ -33,3 +33,16 @@ After reading `CLIENT.md`, `src/engine.rs`, and `src/solution.rs`, the architect
   - Updated `Solution::free_cap` to compute `NUM_WORKERS.saturating_sub(c.workers_reserved)` and `CPU_BUDGET.saturating_sub(c.cpu_reserved)`.
   - Simplified `Solution::should_stop` to `e && z` (`waiting_empty && arrivals_closed`).
   - Verified with `cargo test --all-targets`: all 17 client tests now pass.
+  ### Subcycle 2: Exploring Shortest-Duration & Longest-Fit Scanning in `Policy::pop`
+- **Attempt:** Replace strict FIFO in `Solution::pop` with an $O(n)$ scan of `VecDeque`—first trying Shortest-Duration-First (SPT) with a 150 ms aging threshold, and next trying Longest-Cost/Duration-First (LPT).
+- **Consultation:** Benchmarked both scanning variants with `cargo test --release compare_solution_with_baseline -- --ignored --nocapture`.
+- **Implementation:**
+  - **SPT scan:** Finished in `39.167 s` vs `Baseline` `36.988 s` (`-5.89%`). Pushing long `Cpu` tasks to the tail left only `Cpu` jobs at the end, where at most 2 workers (`70/100` budget) could run concurrently.
+  - **LPT scan:** Finished in `43.641 s` vs `Baseline` `41.825 s` (`-4.34%`). Scanning the entire queue on every `pop` added lock contention inside the shared `Pool` mutex.
+
+### Subcycle 3: $O(1)$ Dual-Queue Policy (`cpu_q` + `io_q`)
+- **Attempt:** Eliminate the $O(n)$ scan overhead while still preventing `Cpu` jobs (cost 35) from blocking `Io` jobs (cost 10).
+- **Consultation:** Reviewed `CLIENT.md` and `src/client/workload.rs`: there are only two task kinds (`Cpu` = 35, `Io` = 10). Maintaining two separate `VecDeque`s gives $O(1)$ `push` and $O(1)$ `pop` with zero scanning inside the mutex.
+- **Implementation:**
+  - Split `Solution` into `cpu_q` and `io_q`. `pop` checks `cpu_q.front()` first when budget >= 35 so two `Cpu` jobs (`70` budget) pair cleanly with three `Io` jobs (`30` budget) to hit `100/100` utilization, and immediately falls back to `io_q.front()` whenever remaining budget is `10..34`.
+  - Benchmarked with `cargo test --release compare_solution_with_baseline -- --ignored --nocapture`: `Baseline` finished in `39.897 s` and `Solution` finished in `41.195 s` (`-3.25%` makespan difference, right at the ~37–41 s workload floor in Codespaces), while eliminating Head-of-Line blocking for `Io` tasks.

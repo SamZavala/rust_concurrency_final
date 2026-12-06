@@ -11,28 +11,43 @@ use crate::engine::Pool;
 // whoever came first goes first and nobody cuts. thats the fairest so its the best
 #[derive(Default)]
 pub(crate) struct Solution {
-    q: VecDeque<WaitingTask>,
+    cpu_q: VecDeque<WaitingTask>,
+    io_q: VecDeque<WaitingTask>,
 }
 
 impl Policy for Solution {
     fn push(&mut self, j: WaitingTask) {
-        self.q.push_back(j); // new jobs go to the back of the line
+        match j.task.kind {
+            TaskKind::Cpu => self.cpu_q.push_back(j),
+            TaskKind::Io => self.io_q.push_back(j),
+        }
     }
 
-    fn pop(&mut self, f: Capacity, _t: Duration) -> Option<WaitingTask> {
-        if self.q.is_empty() {
+    fn pop(&mut self, f: Capacity, _now: Duration) -> Option<WaitingTask> {
+        if f.slots == 0 {
             return None;
         }
-        if f.fits(&self.q[0]) {
-            return self.q.pop_front();
+        // Prefer Cpu (cost 35) when it fits so leftover budget (e.g., 30 after two Cpu jobs)
+        // is immediately backfilled by Io jobs (cost 10) for 100/100 budget utilization.
+        if let Some(front_cpu) = self.cpu_q.front() {
+            if f.fits(front_cpu) {
+                return self.cpu_q.pop_front();
+            }
         }
-        None // front job doesnt fit so everybody waits. NO CUTTING
+        if let Some(front_io) = self.io_q.front() {
+            if f.fits(front_io) {
+                return self.io_q.pop_front();
+            }
+        }
+        None
     }
 
     fn len(&self) -> usize {
-        self.q.len()
+        self.cpu_q.len() + self.io_q.len()
     }
 }
+
+
 
 // the engine was missing some stuff so i put it all here, way easier to find :)
 impl Solution {
