@@ -309,3 +309,80 @@ fn compare_solution_with_baseline() {
         100.0 * (baseline - candidate) / baseline
     );
 }
+// --- Regression tests for concurrency bugs and scheduling policy ---
+
+#[test]
+fn budget_never_exceeds_limit_under_mixed_burst() {
+    let mut queue = VecDeque::new();
+    for id in 1..=30 {
+        let (kind, cost) = if id % 3 == 0 {
+            (TaskKind::Cpu, 35)
+        } else {
+            (TaskKind::Io, 10)
+        };
+        queue.push_back(Task {
+            id,
+            kind,
+            duration_ms: 15,
+            cpu_cost: cost,
+        });
+    }
+    let result = run_tasks(queue, Duration::ZERO);
+    assert_eq!(result.counters.completed, 30);
+    assert!(result.counters.peak_cpu <= CPU_BUDGET);
+    assert!(result.counters.peak_workers <= NUM_WORKERS);
+    assert_eq!(result.counters.cpu_reserved, 0);
+    assert_eq!(result.counters.workers_reserved, 0);
+}
+
+#[test]
+fn quiet_gap_between_batches_does_not_stop_manager_early() {
+    // First batch finishes around 15ms; second batch arrives at 80ms after a long quiet gap.
+    let mut queue = VecDeque::new();
+    for id in 1..=4 {
+        queue.push_back(Task {
+            id,
+            kind: TaskKind::Io,
+            duration_ms: 15,
+            cpu_cost: 10,
+        });
+    }
+    let arrivals = vec![
+        Duration::ZERO,
+        Duration::from_millis(1),
+        Duration::from_millis(80),
+        Duration::from_millis(81),
+    ];
+    let result = run_tasks_at(queue, arrivals);
+    assert_eq!(result.counters.completed, 4);
+    assert_eq!(result.tasks.len(), 4);
+}
+
+#[test]
+fn io_tasks_bypass_head_of_line_cpu_blocking() {
+    // Two CPU tasks (cost 35 each = 70) leave 30 budget free.
+    // A third CPU task (cost 35) cannot fit, so subsequent IO tasks (cost 10) should run first.
+    let mut queue = VecDeque::new();
+    for (id, kind, cost, dur) in [
+        (1, TaskKind::Cpu, 35, 60),
+        (2, TaskKind::Cpu, 35, 60),
+        (3, TaskKind::Cpu, 35, 20),
+        (4, TaskKind::Io, 10, 10),
+        (5, TaskKind::Io, 10, 10),
+        (6, TaskKind::Io, 10, 10),
+    ] {
+        queue.push_back(Task {
+            id,
+            kind,
+            duration_ms: dur,
+            cpu_cost: cost,
+        });
+    }
+    let result = run_tasks(queue, Duration::ZERO);
+    assert_eq!(result.counters.completed, 6);
+
+    let cpu3 = result.tasks.iter().find(|t| t.id == 3).unwrap();
+    let io4 = result.tasks.iter().find(|t| t.id == 4).unwrap();
+    
+    assert!(io4.start < cpu3.start);
+}

@@ -46,3 +46,25 @@ After reading `CLIENT.md`, `src/engine.rs`, and `src/solution.rs`, the architect
 - **Implementation:**
   - Split `Solution` into `cpu_q` and `io_q`. `pop` checks `cpu_q.front()` first when budget >= 35 so two `Cpu` jobs (`70` budget) pair cleanly with three `Io` jobs (`30` budget) to hit `100/100` utilization, and immediately falls back to `io_q.front()` whenever remaining budget is `10..34`.
   - Benchmarked with `cargo test --release compare_solution_with_baseline -- --ignored --nocapture`: `Baseline` finished in `39.897 s` and `Solution` finished in `41.195 s` (`-3.25%` makespan difference, right at the ~37–41 s workload floor in Codespaces), while eliminating Head-of-Line blocking for `Io` tasks.
+
+  ### Subcycle 4: Adding Regression Tests
+- **Attempt:** Write targeted tests in `src/tests.rs` covering each bug and scheduling behavior so regressions cannot return.
+- **Consultation:** Reviewed `src/tests.rs` helper functions (`run_tasks`, `run_tasks_at`) to ensure new tests follow the exact client conventions without modifying `Baseline` or existing client tests.
+- **Implementation:** Added `budget_never_exceeds_limit_under_mixed_burst`, `quiet_gap_between_batches_does_not_stop_manager_early`, and `io_tasks_bypass_head_of_line_cpu_blocking` to `src/tests.rs`. Verified all 20 tests pass with `cargo test --all-targets`.
+
+## 3. Discourse
+Comparing our final `Solution` against `Baseline` highlights the trade-offs between strict FIFO and class-separated queuing under budget limits:
+- **Baseline (Single FIFO Queue):** Simple and $O(1)$, `Baseline` only inspects the front of a single queue. Whenever two `Cpu` tasks are active (`70/100` budget) and a third `Cpu` task sits at index 0, remaining capacity (`30` units and `6` idle workers) is wasted until one `Cpu` task completes, delaying all `Io` tasks queued behind it.
+- **Our Solution ($O(1)$ Dual Queues — `cpu_q` and `io_q`):** By separating `Cpu` and `Io` arrivals into two FIFO queues, `Solution` preserves $O(1)$ lock-hold times inside the manager mutex while allowing `Io` tasks (`10` budget) to backfill leftover capacity whenever `Cpu` tasks (`35` budget) cannot fit. Even though total makespan on the 1,000-job benchmark is bounded near ~39–41 s by the total CPU work (~200 s across 8 workers and a 100-unit budget cap), separating the queues prevents Head-of-Line blocking and reduces queueing wait times for `Io` jobs.
+
+## 4. Reflections
+## 4. Reflections
+This project made it really clear how subtle concurrency bugs can hide behind code that looks like it works on the surface. At first glance, the junior developer's code compiled, spawned 8 workers, and passed basic checks, so it was easy to miss why things were breaking under load.
+
+The biggest surprise for me was the `while let` loop in `run_worker`. On paper, grabbing a job from a channel with `while let Ok(x) = rx.lock().unwrap().recv()` looks super clean, so I didn't suspect it right away. Seeing that Rust keeps the mutex guard alive until the end of the entire loop body—which meant one worker was holding the lock the whole time it ran `t.run()`—was a good reminder to always pay attention to lock lifetimes and drop locks before doing any heavy work.
+
+Fixing the budget bug and the early shutdown also reinforced how important timing is when sharing state between threads:
+- **Reserve resources right when you decide to use them:** Waiting until a worker started running a task to add its `cpu_cost` left a window where the manager kept dispatching more jobs and blew past the 100-unit budget. Moving that reservation into `on_dispatch` fixed the race condition immediately.
+- **An empty queue doesn't mean the work is done:** Checking whether the queue was empty without checking `arrivals_closed` caused the manager to quit during quiet gaps. Separating "nothing waiting right now" from "no more jobs will ever arrive" is simple, but easy to overlook.
+
+Finally, experimenting with `Policy::pop` showed me that fancier logic isn't always faster in concurrent code. Scanning the whole `VecDeque` for shortest or longest jobs actually slowed down my runs (`39.17 s` and `43.64 s` compared to `Baseline`) because doing extra work while holding the shared mutex added overhead, and pushing heavy `Cpu` tasks to the end left workers idle at the finish. Switching to two simple `O(1)` queues (`cpu_q` and `io_q`) kept the lock fast while still letting `Io` tasks backfill around `Cpu` tasks without getting stuck behind them.
